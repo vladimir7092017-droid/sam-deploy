@@ -14,10 +14,12 @@ import re
 import shutil
 import stat
 import tempfile
+import time
 
 ROOT = Path('/var/www/smartangar-rf/public_html')
 BACKUP = Path('/home/site-deploy/site004-backup')
 MANIFEST = Path('/etc/site-deploy/site004-manifest.json')
+PROBE_CONFIG = Path('/etc/site-deploy/site004-probe.json')
 BEFORE = b'Angarlp@yandex.ru'
 AFTER = b'smartangar@yandex.ru'
 MAX_HTML_BYTES = 12 * 1024 * 1024
@@ -171,9 +173,65 @@ def inventory(root):
     return rows
 
 
+def load_probe_config(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as config:
+        info = os.fstat(config.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+            raise PermissionError('Probe config must be a root-owned regular file')
+        data = config.read(1025)
+    if len(data) > 1024:
+        raise ValueError('Probe config is too large')
+    return json.loads(data)
+
+
+def probe_operation(operation, root, config):
+    nonce = config.get('nonce')
+    expires_at = config.get('expires_at')
+    if not isinstance(nonce, str) or not re.fullmatch(r'[0-9a-f]{32}', nonce):
+        raise ValueError('Invalid probe nonce')
+    if type(expires_at) is not int or not 0 < expires_at - time.time() <= 86400:
+        raise ValueError('Probe approval window is closed or longer than 24 hours')
+    filename = f'sam29-deploy-probe-{nonce}.html'
+    expected = f'<!doctype html><meta charset="utf-8"><p>SAM29 probe {nonce}</p>\n'.encode('ascii')
+    directory = os.open(root, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if operation == 'probe-write':
+            fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o644, dir_fd=directory)
+            with os.fdopen(fd, 'wb') as out:
+                try:
+                    out.write(expected)
+                    out.flush()
+                    os.fchmod(out.fileno(), 0o644)
+                    os.fsync(out.fileno())
+                except OSError:
+                    os.unlink(filename, dir_fd=directory)
+                    raise
+        elif operation in ('probe-read', 'probe-remove'):
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(filename, flags, dir_fd=directory), 'rb') as source:
+                info = os.fstat(source.fileno())
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or info.st_uid != os.geteuid() or source.read(len(expected) + 1) != expected):
+                    raise ValueError('Probe file does not match the approved content')
+                if operation == 'probe-remove':
+                    current = os.stat(filename, dir_fd=directory, follow_symlinks=False)
+                    if not os.path.samestat(info, current) or current.st_nlink != 1:
+                        raise ValueError('Probe file changed before removal')
+                    os.unlink(filename, dir_fd=directory)
+        else:
+            raise ValueError('Invalid probe operation')
+    finally:
+        os.close(directory)
+    return {'operation': operation, 'path': filename, 'sha256': sha(expected)}
+
+
 def execute(operation, root=ROOT, manifest_path=MANIFEST, backup=BACKUP):
     if os.geteuid() == 0:
         raise PermissionError('Do not run release as root')
+    if operation in ('probe-write', 'probe-read', 'probe-remove'):
+        return probe_operation(operation, root, load_probe_config(PROBE_CONFIG))
     # Serialize all operations against the same backup namespace.
     lock_path = backup.parent / (backup.name + '.lock')
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
@@ -239,6 +297,7 @@ def _execute_locked(operation, root, manifest_path, backup):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('operation', choices=('inventory', 'prepare', 'publish', 'rollback'))
+    parser.add_argument('operation', choices=('inventory', 'prepare', 'publish', 'rollback',
+                                              'probe-write', 'probe-read', 'probe-remove'))
     args = parser.parse_args()
     print(json.dumps(execute(args.operation), ensure_ascii=False))

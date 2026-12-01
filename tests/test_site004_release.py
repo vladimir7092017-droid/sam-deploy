@@ -1,13 +1,20 @@
 import hashlib
 import fcntl
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
+import time
 import unittest
+from urllib.error import HTTPError
+from urllib.request import build_opener, ProxyHandler
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'server'))
 import site004_release as release
+from site004_ssh_guard import select_operation
 
 
 class Site004Tests(unittest.TestCase):
@@ -117,6 +124,85 @@ class Site004Tests(unittest.TestCase):
         self.run_operation('prepare')
         with self.assertRaises(FileExistsError):
             self.run_operation('prepare')
+
+    def test_probe_publish_read_and_remove_leaves_site_unchanged(self):
+        config = {'nonce': '1' * 32, 'expires_at': int(time.time()) + 600}
+        written = release.probe_operation('probe-write', self.root, config)
+        path = self.root / written['path']
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), written['sha256'])
+        self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(release.probe_operation('probe-read', self.root, config)['sha256'],
+                         written['sha256'])
+        with self.assertRaises(FileExistsError):
+            release.probe_operation('probe-write', self.root, config)
+        release.probe_operation('probe-remove', self.root, config)
+        self.assertEqual(list(self.root.iterdir()), [self.file])
+        self.assertEqual(self.file.read_bytes(), self.original)
+
+    def test_probe_http_status_and_body_hash(self):
+        config = {'nonce': '4' * 32, 'expires_at': int(time.time()) + 600}
+        handler = partial(SimpleHTTPRequestHandler, directory=self.root)
+        with ThreadingHTTPServer(('127.0.0.1', 0), handler) as http:
+            worker = threading.Thread(target=http.serve_forever)
+            worker.start()
+            try:
+                url = f'http://127.0.0.1:{http.server_port}/sam29-deploy-probe-{config["nonce"]}.html'
+                client = build_opener(ProxyHandler({}))
+                with self.assertRaises(HTTPError) as absent:
+                    client.open(url, timeout=3)
+                self.assertEqual(absent.exception.code, 404)
+                absent.exception.close()
+                receipt = release.probe_operation('probe-write', self.root, config)
+                with client.open(url, timeout=3) as published:
+                    self.assertEqual(published.status, 200)
+                    self.assertEqual(hashlib.sha256(published.read()).hexdigest(), receipt['sha256'])
+                release.probe_operation('probe-remove', self.root, config)
+                with self.assertRaises(HTTPError) as removed:
+                    client.open(url, timeout=3)
+                self.assertEqual(removed.exception.code, 404)
+                removed.exception.close()
+            finally:
+                http.shutdown()
+                worker.join()
+
+    def test_probe_refuses_symlink_and_unexpected_file(self):
+        config = {'nonce': '2' * 32, 'expires_at': int(time.time()) + 600}
+        path = self.root / ('sam29-deploy-probe-' + config['nonce'] + '.html')
+        path.symlink_to(self.file)
+        for operation in ('probe-write', 'probe-read', 'probe-remove'):
+            with self.assertRaises(OSError):
+                release.probe_operation(operation, self.root, config)
+        path.unlink()
+        path.write_bytes(b'other content')
+        for operation in ('probe-read', 'probe-remove'):
+            with self.assertRaises(ValueError):
+                release.probe_operation(operation, self.root, config)
+        self.assertEqual(path.read_bytes(), b'other content')
+        self.assertEqual(self.file.read_bytes(), self.original)
+
+    def test_probe_refuses_expired_window_and_path_like_nonce(self):
+        for config in ({'nonce': '3' * 32, 'expires_at': 1},
+                       {'nonce': '../index', 'expires_at': int(time.time()) + 600}):
+            with self.assertRaises(ValueError):
+                release.probe_operation('probe-write', self.root, config)
+        self.assertEqual(list(self.root.iterdir()), [self.file])
+
+    def test_guard_roles_allow_only_their_exact_commands(self):
+        roles = {'probe': ('probe-write', 'probe-read', 'probe-remove'),
+                 'prepare': ('inventory', 'prepare'), 'publish': ('publish', 'rollback')}
+        for owner, operations in roles.items():
+            for operation in operations:
+                command = f'site004-{operation}'
+                self.assertEqual(select_operation(owner, command), operation)
+                for role in roles.keys() - {owner}:
+                    with self.assertRaises(ValueError):
+                        select_operation(role, command)
+                with self.assertRaises(ValueError):
+                    select_operation(owner, command + ' argument')
+        for role in roles:
+            for command in ('', 'sh', 'site004-probe-write; id'):
+                with self.assertRaises(ValueError):
+                    select_operation(role, command)
 
 
 if __name__ == '__main__':

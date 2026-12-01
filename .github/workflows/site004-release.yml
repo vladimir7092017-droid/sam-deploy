@@ -8,6 +8,9 @@ on:
         required: true
         type: choice
         options:
+          - probe-write
+          - probe-read
+          - probe-remove
           - inventory
           - prepare
           - publish
@@ -19,12 +22,12 @@ jobs:
   restricted:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    environment: production-smartangar
+    environment: ${{ startsWith(inputs.operation, 'probe-') && 'production-smartangar-probe' || (inputs.operation == 'inventory' || inputs.operation == 'prepare') && 'production-smartangar-prepare' || 'production-smartangar' }}
     timeout-minutes: 6
     env:
       SAM_HOST: ${{ vars.SAM_HOST }}
       SAM_HOST_FINGERPRINT: ${{ vars.SAM_HOST_FINGERPRINT }}
-      SAM_SSH_KEY: ${{ secrets.SAM_SSH_KEY }}
+      SAM_SSH_KEY: ${{ startsWith(inputs.operation, 'probe-') && secrets.SITE004_PROBE_SSH_KEY || '' }}${{ (inputs.operation == 'inventory' || inputs.operation == 'prepare') && secrets.SITE004_PREPARE_SSH_KEY || '' }}${{ (inputs.operation == 'publish' || inputs.operation == 'rollback') && secrets.SITE004_PUBLISH_SSH_KEY || '' }}
       OPERATION: ${{ inputs.operation }}
     steps:
       - name: Check expected host and execute only approved SITE-004 command
@@ -37,7 +40,7 @@ jobs:
           : "${SAM_SSH_KEY:?Missing protected SAM_SSH_KEY}"
           [[ "$SAM_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
           case "$OPERATION" in
-            inventory|prepare|publish|rollback) ;;
+            probe-write|probe-read|probe-remove|inventory|prepare|publish|rollback) ;;
             *) exit 1 ;;
           esac
           directory=$(mktemp -d)
