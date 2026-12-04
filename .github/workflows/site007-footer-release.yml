@@ -1,0 +1,63 @@
+name: SITE-007 restricted footer release
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        required: true
+        type: choice
+        options: [canary, prepare, publish, rollback]
+permissions:
+  contents: read
+concurrency:
+  group: site007-smartangar-release
+  cancel-in-progress: false
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    environment: ${{ inputs.operation == 'canary' && 'site007-canary' || inputs.operation == 'prepare' && 'site007-prepare' || 'site007-release' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restricted SSH and independent HTTPS readback
+        env:
+          SAM_HOST: ${{ vars.SAM_HOST }}
+          SAM_HOST_FINGERPRINT: ${{ vars.SAM_HOST_FINGERPRINT }}
+          ROLE_KEY: ${{ secrets.SITE007_SSH_KEY }}
+          OP: ${{ inputs.operation }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${SAM_HOST:?Missing host}" "${SAM_HOST_FINGERPRINT:?Missing pinned host fingerprint}" "${ROLE_KEY:?Missing protected role key}"
+          [[ "$SAM_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]
+          case "$OP" in canary|prepare|publish|rollback) ;; *) exit 1 ;; esac
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          printf '%s\n' "$ROLE_KEY" > "$tmp/key"
+          unset ROLE_KEY
+          ssh-keyscan -T 10 -t ed25519 "$SAM_HOST" > "$tmp/known_hosts" 2>/dev/null
+          [[ "$(ssh-keygen -lf "$tmp/known_hosts" | awk '{print $2}')" == "$SAM_HOST_FINGERPRINT" ]]
+          remote() {
+            ssh -F /dev/null -T -i "$tmp/key" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o UserKnownHostsFile="$tmp/known_hosts" -o GlobalKnownHostsFile=/dev/null "site-deploy@$SAM_HOST" "site007-$1"
+          }
+          remote "$OP" > "$tmp/receipt.json"
+          python - "$tmp/receipt.json" "$OP" <<'PY'
+          import json,sys
+          p=json.load(open(sys.argv[1]))
+          assert p["op"]==sys.argv[2]
+          assert p["source_sha"]=="3a3c17951c2585616d91e6cf7fb9c33308e0b7f8"
+          print(json.dumps(p,sort_keys=True))
+          PY
+          if [[ "$OP" == publish ]]; then
+            if ! python3 server/site007/verify_live.py "$tmp/receipt.json"; then
+              echo 'HTTPS verification failed; invoking same-role rollback.'
+              remote rollback > "$tmp/rollback.json"
+              python3 server/site007/verify_live.py "$tmp/rollback.json"
+              exit 1
+            fi
+          elif [[ "$OP" == rollback ]]; then
+            python3 server/site007/verify_live.py "$tmp/receipt.json"
+          fi

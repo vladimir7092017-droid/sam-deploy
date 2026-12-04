@@ -1,0 +1,5 @@
+footer { padding: 42px 0; }
+.footer-grid { display: grid; grid-template-columns: 1.2fr 1fr 1fr; gap: 24px; }
+footer a { display: block; text-decoration: none; margin: 6px 0; }
+footer h2 { font-size: 28px; }
+.legal { margin-top: 22px; color: #a6babf; font-size: 12px; }
