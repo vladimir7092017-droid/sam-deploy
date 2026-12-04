@@ -188,7 +188,10 @@ def main():
         if args.op=="canary":
             canary(root)
             verify(root,{n:pairs[n]["before"] for n in FILES})
+            (STATE / (manifest+".canary")).write_text(manifest,encoding="ascii")
         elif args.op=="prepare":
+            if (STATE / (manifest+".canary")).read_text(encoding="ascii") != manifest:
+                raise ValueError("canary not verified for this manifest")
             prepare(root,pairs,manifest,STATE)
         else:
             old,new=read_backup(STATE,manifest,pairs)
