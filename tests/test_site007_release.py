@@ -44,7 +44,7 @@ class Tests(unittest.TestCase):
             if name in release.HTML:
                 data=b'<form>unchanged</form>'+ (release.FRAGMENTS/"original-footer.html").read_bytes()+b'<script>ym()</script>'
             else:
-                data=(release.FRAGMENTS/"original-footer.css").read_bytes().rstrip(b"\\n")+b"\\n"+release.MEDIA_OLD
+                data=(release.FRAGMENTS/"original-footer.css").read_bytes().rstrip(b"\n")+b"\n"+release.MEDIA_OLD
             p.write_bytes(data)
             old[name]=data
         new={n:release.patch(n,d) for n,d in old.items()}
