@@ -1,0 +1,110 @@
+name: Managed checks
+run-name: "Manual check / ${{ inputs.target }}"
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Choose a number or the full set
+        type: choice
+        required: true
+        default: '02'
+        options: ['02', '03', '04', '05', '06', '09', 'all']
+permissions: {}
+jobs:
+  check:
+    if: >-
+      github.repository == 'vladimir7092017-droid/sam-deploy' &&
+      github.actor == github.repository_owner &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.private == false &&
+      github.run_attempt == 1 &&
+      contains(fromJSON('["02","03","04","05","06","09","all"]'), inputs.target)
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: ${{ fromJSON(inputs.target == 'all' && '["02","03","04","05","06","09"]' || format('["{0}"]', inputs.target)) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    environment: sam-check-${{ matrix.slot }}
+    concurrency:
+      group: sam-check-${{ matrix.slot }}
+      cancel-in-progress: false
+    steps:
+      - name: Verify remote state and public page
+        shell: bash
+        env:
+          SLOT: ${{ matrix.slot }}
+          HOST: ${{ secrets.CHECK_HOST }}
+          PIN: ${{ secrets.CHECK_PIN }}
+          IDENT: ${{ secrets.CHECK_USER }}
+          KEY: ${{ secrets.CHECK_KEY }}
+          WEB: ${{ secrets.CHECK_WEB }}
+        run: |
+          set -eu
+          umask 077
+          python3 -I - <<'PY'
+          import hashlib, os, re, subprocess, sys, tempfile
+          from pathlib import Path
+          from html.parser import HTMLParser
+          from http.client import HTTPSConnection
+
+          class Page(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.refs = []
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+                  if tag == 'link' and 'canonical' in (attrs.get('rel') or '').lower().split():
+                      self.refs.append(attrs.get('href'))
+
+          def require(value):
+              if not value:
+                  raise ValueError()
+
+          def main():
+              slot, host, pin, user, key, web = (os.environ.pop(n).strip() for n in
+                  ('SLOT', 'HOST', 'PIN', 'IDENT', 'KEY', 'WEB'))
+              require(slot in ('02','03','04','05','06','09'))
+              require(re.fullmatch('[a-z][a-z0-9_-]{1,24}'+slot,user) and re.fullmatch('[a-z0-9][a-z0-9.-]+',host))
+              require(re.fullmatch('ssh-ed25519 [A-Za-z0-9+/]{68}',pin) and key)
+              tag, domain, expected = web.split()
+              require(tag == slot and re.fullmatch('[a-z0-9-]+(?:[.][a-z0-9-]+)+',domain))
+              require(expected == 'canonical' if slot == '05' else re.fullmatch('[0-9a-f]{64}',expected))
+              with tempfile.TemporaryDirectory() as tmp:
+                  ident, known = Path(tmp)/'key', Path(tmp)/'known'
+                  ident.write_text(key+'\n')
+                  known.write_text(host+' '+pin+'\n')
+                  run = subprocess.run(['ssh','-F','/dev/null','-n','-T','-i',str(ident),
+                      '-oBatchMode=yes','-oIdentitiesOnly=yes','-oIdentityAgent=none',
+                      '-oStrictHostKeyChecking=yes','-oHostKeyAlgorithms=ssh-ed25519',
+                      '-oGlobalKnownHostsFile=/dev/null','-oUserKnownHostsFile='+str(known),
+                      '-oClearAllForwardings=yes','-oConnectTimeout=15','-oConnectionAttempts=1',
+                      user+'@'+host,'slot'+slot+'-check'], stdin=subprocess.DEVNULL,
+                      stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,timeout=45,
+                      env={'PATH':'/usr/bin:/bin'},check=True)
+                  require(run.stdout == ('slot'+slot+' verified\n').encode('ascii'))
+              print('SSH check passed',flush=True)
+              conn=HTTPSConnection(domain,timeout=30)
+              try:
+                  conn.request('GET','/',headers={'Cache-Control':'no-cache','Accept-Encoding':'identity'})
+                  resp=conn.getresponse()
+                  require(resp.status==200 and resp.headers.get_content_type()=='text/html')
+                  data=resp.read(4194305)
+                  require(0<len(data)<=4194304)
+              finally:
+                  conn.close()
+              if expected=='canonical':
+                  page=Page()
+                  page.feed(data.decode('utf8'))
+                  page.close()
+                  require(page.refs == ['https://'+domain+'/'])
+                  print('HTTPS canonical verified')
+              else:
+                  require(hashlib.sha256(data).hexdigest()==expected)
+                  print('HTTPS content verified')
+
+          try:
+              main()
+          except Exception:
+              sys.exit('Check failed. Inspect the last confirmed step. No retry.')
+          PY
