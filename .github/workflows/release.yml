@@ -1,0 +1,136 @@
+name: Release
+run-name: "${{ inputs.operation }} / ${{ inputs.slot }} / ${{ inputs.revision }}"
+on:
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: Number
+        type: choice
+        required: true
+        options: ['02','03','04','05','06','08','09']
+      operation:
+        description: Operation
+        type: choice
+        required: true
+        default: status
+        options: [status, publish, rollback]
+      revision:
+        description: Exact release commit
+        type: string
+        required: true
+permissions: {}
+concurrency:
+  group: release-${{ inputs.slot }}
+  cancel-in-progress: false
+jobs:
+  release:
+    if: >-
+      github.repository == 'vladimir7092017-droid/sam-deploy' &&
+      github.actor == github.repository_owner &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.private == false &&
+      github.run_attempt == 1 &&
+      contains(fromJSON('["02","03","04","05","06","08","09"]'), inputs.slot)
+    environment: ${{ inputs.slot == '08' && 'production-site008' || format('sam-check-{0}', inputs.slot) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Apply protected operation
+        shell: bash
+        env:
+          SLOT: ${{ inputs.slot }}
+          OP: ${{ inputs.operation }}
+          REF_ID: ${{ inputs.revision }}
+          REMOTE_ADDR: ${{ secrets.REL_ADDR }}
+          REMOTE_PIN: ${{ secrets.REL_PIN }}
+          REMOTE_KEY: ${{ secrets.REL_KEY }}
+          REMOTE_PAGE: ${{ secrets.REL_PAGE }}
+          SOURCE_NAME: ${{ secrets.REL_SOURCE }}
+          SOURCE_KEY: ${{ inputs.operation == 'publish' && secrets.REL_READ || '' }}
+        run: |
+          set -eu
+          umask 077
+          python3 -I - <<'PY'
+          import sys, os, re, subprocess, tempfile, json, hashlib, base64
+          from pathlib import Path
+          from http.client import HTTPSConnection
+          
+          def expect(ok):
+              if not ok: raise ValueError()
+          def get(domain,path,limit):
+              c=HTTPSConnection(domain,timeout=16)
+              try:
+                  c.request('GET',path,headers={'Accept-Encoding':'identity','Cache-Control':'no-cache','User-Agent':'release-check'})
+                  r=c.getresponse()
+                  b=r.read(limit+1)
+                  expect(len(b)<=limit)
+                  return r.status,b
+              finally:c.close()
+          def run(args,data=b'',env=None,timeout=90):
+              return subprocess.run(args,input=data,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,check=True,
+                                    timeout=timeout,env=env or {'PATH':'/usr/bin:/bin'}).stdout
+          def channel(p,host,pin,key):
+              expect(re.fullmatch('ssh-ed25519 [A-Za-z0-9+/]{68}',pin) and key)
+              p.mkdir(mode=0o700)
+              (p/'key').write_text(key+'\n')
+              (p/'known').write_text(host+' '+pin+'\n')
+              return ['/usr/bin/ssh','-F','/dev/null','-T','-i',str(p/'key'),'-oBatchMode=yes','-oIdentitiesOnly=yes',
+                      '-oIdentityAgent=none','-oStrictHostKeyChecking=yes','-oHostKeyAlgorithms=ssh-ed25519',
+                      '-oGlobalKnownHostsFile=/dev/null','-oUserKnownHostsFile='+str(p/'known'),'-oClearAllForwardings=yes',
+                      '-oConnectTimeout=12','-oConnectionAttempts=1']
+          def package(p,source,read,ref,slot):
+              expect(re.fullmatch('[a-zA-Z0-9_-]+/[a-zA-Z0-9_-]+',source))
+              status,meta=get('api.github.com','/meta',1048576)
+              expect(status==200)
+              pin,=[v for v in json.loads(meta)['ssh_keys'] if v.startswith('ssh-ed25519 ')]
+              args=channel(p/'reader','github.com',pin,read)
+              import shlex
+              env={'PATH':'/usr/bin:/bin','HOME':str(p),'GIT_CONFIG_NOSYSTEM':'1','GIT_TERMINAL_PROMPT':'0',
+                   'GIT_SSH_COMMAND':shlex.join(args),'GIT_SSH_VARIANT':'ssh'}
+              git=['/usr/bin/git','-C',str(p)]
+              run(git+['init','--quiet','--bare'],env=env)
+              run(git+['fetch','--quiet','--depth=1','--no-tags','git@github.com:'+source+'.git',ref],env=env)
+              expect(run(git+['rev-parse','FETCH_HEAD^{commit}'],env=env).decode().strip()==ref)
+              obj=ref+':'+slot+'/release.json'
+              expect(int(run(git+['cat-file','-s',obj],env=env))<=16777216)
+              body=run(git+['cat-file','blob',obj],env=env)
+              expect(json.loads(body)['site']==slot)
+              return body
+          def verify(domain,files):
+              expect(1<=len(files)<=80)
+              for path,digest in files:
+                  expect(re.fullmatch('[a-zA-Z0-9_./-]{1,210}',path) and '..' not in path and not path.startswith('/'))
+                  status,b=get(domain,'/'+path,8388608)
+                  expect(status in (404,410) if digest is None else status==200 and hashlib.sha256(b).hexdigest()==digest)
+          def main():
+              slot,op,ref,host,pin,key,domain,source,read=[os.environ.pop(x).strip() for x in
+                  ('SLOT','OP','REF_ID','REMOTE_ADDR','REMOTE_PIN','REMOTE_KEY','REMOTE_PAGE','SOURCE_NAME','SOURCE_KEY')]
+              expect(slot in ('02','03','04','05','06','08','09') and op in ('publish','rollback','status'))
+              expect(re.fullmatch('[a-f0-9]{40}',ref) and re.fullmatch('[a-z0-9][a-z0-9.-]+',host))
+              expect(re.fullmatch('[a-z0-9-]+(?:[.][a-z0-9-]+)+',domain))
+              with tempfile.TemporaryDirectory() as tmp:
+                  p=Path(tmp)
+                  cmd=channel(p/'writer',host,pin,key)+['samrel'+slot+'@'+host]
+                  def remote(action,body=b''):
+                      out=run(cmd+['release-'+slot+' '+action+' '+ref],body,timeout=120)
+                      result=json.loads(out)
+                      expect(result['site']==slot and result['ref']==ref and result['op']==action)
+                      return result['files']
+                  body=package(p,source,read,ref,slot) if op=='publish' else b''
+                  print('Request ready',flush=True)
+                  files=remote(op,body)
+                  print('Remote operation confirmed',flush=True)
+                  try:
+                      verify(domain,files)
+                  except Exception:
+                      if op=='publish':
+                          print('External check failed. Restoring previous files.',flush=True)
+                          verify(domain,remote('rollback'))
+                          print('Restore verified',flush=True)
+                      raise
+                  print('Public files verified',flush=True)
+          try:
+              main()
+          except Exception:
+              sys.exit('Operation failed. Check state before any further changes.')
+          PY
