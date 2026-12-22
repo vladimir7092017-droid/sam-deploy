@@ -1,0 +1,156 @@
+name: Restricted SITE-008
+run-name: "SITE-008 / ${{ inputs.operation }}"
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Select a single operation
+        required: true
+        type: choice
+        default: verify
+        options: [verify, check, publish, rollback]
+permissions: {}
+concurrency:
+  group: site008-live
+  cancel-in-progress: false
+jobs:
+  run:
+    if: >-
+      github.repository == 'vladimir7092017-droid/sam-deploy' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.private == false &&
+      github.run_attempt == 1
+    runs-on: ubuntu-latest
+    environment: production-site008
+    timeout-minutes: 7
+    steps:
+      - name: Run restricted operation
+        shell: bash
+        env:
+          OP: ${{ inputs.operation }}
+          WEB: ${{ secrets.SITE008_WEB }}
+          HOST: ${{ inputs.operation != 'verify' && secrets.SITE008_HOST || '' }}
+          DEPLOY_USER: ${{ inputs.operation != 'verify' && secrets.SITE008_USER || '' }}
+          PIN: ${{ inputs.operation != 'verify' && secrets.SITE008_HOSTKEY || '' }}
+          KEY: ${{ inputs.operation != 'verify' && secrets.SITE008_KEY || '' }}
+        run: |
+          set -eu
+          umask 077
+          python3 -I - <<'PY'
+          import hashlib, os, re, subprocess, sys, tempfile
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+          def require(ok):
+              if not ok:
+                  raise ValueError()
+
+          class Direct(HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          class Document(HTMLParser):
+              def __init__(self, marker):
+                  super().__init__()
+                  self.marker, self.forms, self.scripts = marker, [], []
+
+              def handle_starttag(self, tag, attrs):
+                  attrs = dict(attrs)
+                  if tag == 'form' and self.marker in attrs:
+                      self.forms.append((attrs.get('method', '').lower(), attrs.get('action')))
+                  if tag == 'script' and attrs.get('src'):
+                      self.scripts.append(attrs['src'])
+
+          def policy():
+              origin, asset, endpoint, marker, old, new = os.environ.pop('WEB').strip().split()
+              require(re.fullmatch(r'https://[a-z0-9-]+(?:[.][a-z0-9-]+)+', origin))
+              for part in [asset, endpoint]:
+                  require(re.fullmatch(r'/[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_-]+)*[.][a-z]+', part))
+              require(re.fullmatch('data-[a-z-]+', marker))
+              require(old != new and all(re.fullmatch('[0-9a-f]{64}', v) for v in [old, new]))
+              return origin, asset, endpoint, marker, {'v4':old, 'v5':new}
+
+          def read(url):
+              req = Request(url, headers={'Cache-Control':'no-cache', 'Accept-Encoding':'identity'})
+              with build_opener(Direct()).open(req, timeout=24) as r:
+                  require(r.status == 200 and r.url == url)
+                  data = r.read(4194305)
+                  require(len(data) < 4194305)
+                  return data
+
+          def verify(config, expected=None):
+              origin, asset, endpoint, marker, hashes = config
+              doc = Document(marker)
+              doc.feed(read(origin + '/').decode('utf8'))
+              doc.close()
+              require(doc.forms == [('post', endpoint)] * 2)
+              refs = [p for p in doc.scripts if p.split('?')[0] == asset]
+              require(len(refs) == 1)
+              version = next(v for v in hashes if refs[0] == asset + '?v=' + v[1:])
+              require(expected is None or version == expected)
+              require(hashlib.sha256(read(origin + refs[0])).hexdigest() == hashes[version])
+              print('Verified two forms and pinned asset', version, flush=True)
+
+          def channel(folder):
+              host, user, pin, key = (os.environ.pop(k) for k in ('HOST','DEPLOY_USER','PIN','KEY'))
+              require(re.fullmatch('[a-zA-Z0-9][a-zA-Z0-9.-]*',host))
+              require(re.fullmatch('[a-z_][a-z0-9_-]*',user) and user != 'root')
+              require(re.fullmatch('ssh-ed25519 [a-zA-Z0-9+/]+=*',pin) and key.strip())
+              identity, known = Path(folder)/'id', Path(folder)/'hosts'
+              identity.write_text(key.strip()+'\n')
+              known.write_text(host+' '+pin+'\n')
+              options = ['BatchMode=yes','IdentitiesOnly=yes','IdentityAgent=none',
+                         'StrictHostKeyChecking=yes','HostKeyAlgorithms=ssh-ed25519',
+                         'GlobalKnownHostsFile=/dev/null','UserKnownHostsFile='+str(known),
+                         'ClearAllForwardings=yes','ConnectTimeout=10','ConnectionAttempts=1']
+              def remote(action):
+                  require(action in ('check','publish','rollback'))
+                  cmd = ['ssh','-F','/dev/null','-T','-n','-i',str(identity)]
+                  cmd += ['-o'+opt for opt in options]+[user+'@'+host,'site008-'+action]
+                  result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, timeout=65, check=True, env={'PATH':'/usr/bin:/bin'})
+                  return result.stdout.decode('ascii').strip()
+              return remote
+
+          def revert(remote, config):
+              require(remote('rollback') == 'site008 v4 backup')
+              require(remote('check') == 'site008 v4 backup')
+              verify(config, 'v4')
+              print('Recovery verified')
+
+          def operate(op, config, remote):
+              state = remote('check')
+              if op == 'rollback':
+                  require(state in ('site008 v4 backup','site008 v5 backup','site008 partial backup'))
+                  return revert(remote,config)
+              version = {'site008 v4 no-backup':'v4','site008 v4 backup':'v4',
+                         'site008 v5 backup':'v5'}[state]
+              verify(config,version)
+              if op == 'check' or version == 'v5':
+                  return
+              require(op == 'publish')
+              require(remote('publish') == 'site008 v5 backup')
+              require(remote('check') == 'site008 v5 backup')
+              try:
+                  verify(config,'v5')
+              except Exception:
+                  print('External check failed after confirmed publish. Restoring previous revision.')
+                  revert(remote,config)
+                  raise
+
+          def main():
+              op = os.environ['OP']
+              require(op in ('verify','check','publish','rollback'))
+              config = policy()
+              if op == 'verify':
+                  return verify(config)
+              with tempfile.TemporaryDirectory() as folder:
+                  operate(op,config,channel(folder))
+
+          if __name__ == '__main__':
+              try:
+                  main()
+              except Exception:
+                  sys.exit('Stopped. Review configuration and check state before another write.')
+          PY
